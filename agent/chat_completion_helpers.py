@@ -430,17 +430,26 @@ def openai_codex_stale_timeout_floor(est_tokens: int) -> float:
     return 0.0
 
 
-def _bound_openai_codex_stale_timeout(stale_timeout: float, est_tokens: int) -> float:
+def _bound_openai_codex_stale_timeout(agent, stale_timeout: float, est_tokens: int) -> float:
     """Apply the openai-codex stale bounds: raise to ``openai_codex_stale_timeout_floor``
     so healthy gateway-scale requests aren't aborted mid-prefill, then clamp to the flat
     HERMES_CODEX_HARD_TIMEOUT_SECONDS ceiling (#64507, default 1500s — above the max
     floor, a backstop for a request that emits SOME events then wedges; 0 disables).
-    Shared by the worker watchdogs and the inline cron path (#69734)."""
+    The floor is applied after ``_compute_non_stream_stale_timeout``'s run-budget cap,
+    so re-apply that cap last for implicit timeouts: the Codex floor must not override
+    the run-budget cap on implicit stale timeouts (#162947), the same order
+    ``_cloud_stale_timeout_for`` already follows (cap after floors). Shared by the
+    worker watchdogs and the inline cron path (#69734)."""
     floor = openai_codex_stale_timeout_floor(est_tokens)
     if floor:
         stale_timeout = max(stale_timeout, floor)
     hard_timeout = env_float("HERMES_CODEX_HARD_TIMEOUT_SECONDS", 1500.0)
-    return min(stale_timeout, hard_timeout) if hard_timeout > 0 else stale_timeout
+    if hard_timeout > 0:
+        stale_timeout = min(stale_timeout, hard_timeout)
+    is_explicit = getattr(agent, "_stale_timeout_is_explicit", None)
+    if not (callable(is_explicit) and is_explicit()):
+        stale_timeout = cap_to_run_budget(agent, stale_timeout)
+    return stale_timeout
 
 
 def _validated_openrouter_provider_sort(raw_sort: Any) -> Optional[str]:
@@ -833,7 +842,7 @@ def _resolve_direct_stale_timeout(agent, api_kwargs: dict) -> float:
         return float("inf")
     base_url = getattr(agent, "base_url", None)
     if getattr(agent, "api_mode", None) == "codex_responses" and not (base_url and is_local_endpoint(base_url)):
-        return _bound_openai_codex_stale_timeout(float(value), estimate_request_context_tokens(api_kwargs))
+        return _bound_openai_codex_stale_timeout(agent, float(value), estimate_request_context_tokens(api_kwargs))
     return float(value)
 
 
@@ -1179,7 +1188,7 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     local = bool(base_url) and is_local_endpoint(base_url)
     if codex and not local:
         codex_floor = openai_codex_stale_timeout_floor(est_tokens)
-        stale_timeout = _bound_openai_codex_stale_timeout(stale_timeout, est_tokens)
+        stale_timeout = _bound_openai_codex_stale_timeout(agent, stale_timeout, est_tokens)
 
     idle_default = max(effort_floor, next(
         (default for threshold, default in ((100_000, 180.0), (50_000, 120.0), (10_000, 60.0)) if est_tokens > threshold),
